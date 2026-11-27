@@ -26,7 +26,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install -e ".[dev,torch]"
+        run: pip install -e ".[dev,torch,kv]"
 
       - name: Ruff check
         run: ruff check src/ tests/
@@ -54,7 +54,53 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install package with dev dependencies
-        run: pip install -e ".[dev,torch]"
+        run: pip install -e ".[dev,torch,kv]"
 
       - name: Run unit tests
-        run: pytest tests/ -v --ignore=tests/test_integration.py -m "not integration" -x
+        run: pytest tests/ -v --ignore=tests/test_integration.py --ignore=tests/test_kv_skeleton.py -m "not integration" -x
+
+  kv-cross-process:
+    name: KV cross-process (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    env:
+      KACHEDB_SERVER_REF: ${{ vars.KACHEDB_SERVER_REF }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: sdk
+      - name: Require a compatible server commit
+        shell: bash
+        run: |
+          if [[ ! "$KACHEDB_SERVER_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::Set the KACHEDB_SERVER_REF repository variable to a published, compatible KacheDB commit SHA."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          repository: vubon/kachedb
+          ref: ${{ env.KACHEDB_SERVER_REF }}
+          path: server
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify SDK and server wire fixtures match
+        run: cmp sdk/tests/fixtures/kvb1_golden.txt server/crates/kachedb-proto-tensor/tests/fixtures/kvb1_golden.txt
+      - name: Build the server
+        working-directory: server
+        run: cargo build --locked -p kachedb-server
+      - name: Install SDK test dependencies
+        working-directory: sdk
+        run: pip install -e ".[dev,kv]"
+      - name: Run live KV tests
+        working-directory: sdk
+        env:
+          KACHEDB_SERVER_BIN: ${{ github.workspace }}/server/target/debug/kachedb-server
+        run: pytest tests/test_kv_skeleton.py -v -x

@@ -34,8 +34,11 @@ class TestTensorDType:
     def test_int8_size(self) -> None:
         assert TensorDType.INT8.element_size_bytes() == 1
 
-    def test_int4_size(self) -> None:
-        assert TensorDType.INT4.element_size_bytes() == 1
+    def test_legacy_wire_tags(self) -> None:
+        assert [int(dtype) for dtype in TensorDType] == list(range(7))
+        assert TensorDType.INT4 == 6
+        with pytest.raises(ValueError):
+            TensorDType(7)
 
 
 # ── TensorBlockDescriptor Tests ──────────────────────────────────────────
@@ -127,11 +130,15 @@ class TestTensorCodec:
         assert size == 2
         assert len(raw_b) == 16
 
-        # unknown dtype (e.g. float64 -> fallback to FP16)
+        raw_fp8, fp8_tag, size = TensorCodec.serialize_tensor(
+            torch.tensor([1, 2], dtype=torch.uint8)
+        )
+        assert (raw_fp8, int(fp8_tag), size) == (b"\x01\x02", 3, 1)
+
+        # unknown dtype (e.g. float64 -> must fail fast with ValueError, never fallback to FP16)
         t_f64 = torch.ones((2, 4), dtype=torch.float64)
-        _raw_b2, dt2, size2 = TensorCodec.serialize_tensor(t_f64)
-        assert dt2 == TensorDType.FP16
-        assert size2 == 2
+        with pytest.raises(ValueError, match="Unsupported"):
+            TensorCodec.serialize_tensor(t_f64)
 
         # deserialize with bytearray, raw bytes, and readonly memoryview
         deserialized = TensorCodec.deserialize_tensor(
@@ -263,8 +270,13 @@ class TestTensorOperations:
         detach_all()
         assert len(_shm_cache) == 0
 
+    @pytest.mark.parametrize(("tag", "dtype"), [(0, np.float32), (1, np.float16)])
     def test_read_tensor_and_torch(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+        self,
+        tmp_path: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        tag: int,
+        dtype: type[np.floating[Any]],
     ) -> None:
         import os
 
@@ -274,13 +286,12 @@ class TestTensorOperations:
         shm_file = tmp_path / "kachedb_tensor_data"
         size = 1024 * 1024
 
-        # Prepare payload: 64-byte descriptor + 16 float32 values (64 bytes)
+        # Write the original wire tag independently of the client's enum.
         desc = TensorBlockDescriptor()
         desc.magic = TENSOR_DESCRIPTOR_MAGIC
-        desc.dtype = TensorDType.FP32
-        desc.payload_bytes = 16 * 4
-
-        payload_floats = np.array([float(i) * 1.5 for i in range(16)], dtype=np.float32)
+        desc.dtype = tag
+        payload_floats = np.array([float(i) * 1.5 for i in range(16)], dtype=dtype)
+        desc.payload_bytes = payload_floats.nbytes
         content = bytearray(size)
         header_bytes = bytes(desc)
         content[:64] = header_bytes
@@ -311,6 +322,7 @@ class TestTensorOperations:
         )
 
         arr = read_tensor(core_id=7, byte_offset=0, size_bytes=size)
+        assert arr.dtype == np.dtype(dtype)
         assert len(arr) == 16
         assert arr[0] == 0.0
         assert arr[1] == 1.5

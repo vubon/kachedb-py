@@ -33,11 +33,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+kv = ["blake3>=1.0.0"]
 gemma = ["onnxruntime>=1.18.0", "tokenizers>=0.19.0"]
 torch = ["torch>=2.0"]
-vllm = ["torch>=2.0", "vllm>=0.6.0"]
-sglang = ["torch>=2.0", "sglang>=0.3.0"]
-all = ["onnxruntime>=1.18.0", "tokenizers>=0.19.0", "torch>=2.0", "vllm>=0.6.0", "sglang>=0.3.0"]
+vllm = ["blake3>=1.0.0", "vllm==0.11.1", "torch==2.9.0"]
+sglang = ["blake3>=1.0.0", "sglang==0.5.3.post1", "torch==2.8.0"]
+all = ["blake3>=1.0.0", "onnxruntime>=1.18.0", "tokenizers>=0.19.0", "torch>=2.0"]
 dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
