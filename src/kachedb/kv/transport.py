@@ -324,6 +324,7 @@ class UnixConnectionPool:
         *,
         fresh: bool = False,
         prepare: Callable[[_UnixConn], None] | None = None,
+        timeout_ms: int | float | None = None,
     ) -> RespValue:
         """Send one RESP command over a pooled ``AF_UNIX`` socket and decode the reply.
 
@@ -333,12 +334,15 @@ class UnixConnectionPool:
         payload = encode_command(list(args))
         use_fresh = fresh
         retried = False
+        eff_timeout_s = (
+            self._rpc_timeout_s if timeout_ms is None else max(0.001, float(timeout_ms) / 1000.0)
+        )
         while True:
             conn, from_idle = self._acquire(fresh=use_fresh)
             healthy = False
             prepared = prepare is None
             try:
-                conn.sock.settimeout(self._rpc_timeout_s)
+                conn.sock.settimeout(eff_timeout_s)
                 if prepare is not None:
                     prepare(conn)
                     prepared = True
@@ -351,7 +355,7 @@ class UnixConnectionPool:
                 raise
             except TimeoutError as exc:
                 raise KacheTimeoutError(
-                    f"KV Unix RPC timed out after {self._rpc_timeout_s:.3f}s"
+                    f"KV Unix RPC timed out after {eff_timeout_s:.3f}s"
                 ) from exc
             except ProtocolError as exc:
                 if "Connection closed while reading RESP" in str(exc):

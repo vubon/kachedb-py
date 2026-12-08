@@ -6,13 +6,14 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import threading
 import time
 import uuid
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from kachedb.exceptions import ConnectionError as KacheConnectionError
 from kachedb.exceptions import PoolExhaustedError, ProtocolError, ResponseError
@@ -39,9 +40,12 @@ if TYPE_CHECKING:
     from kachedb.resp import RespValue
 
 KvMode = Literal["disabled", "ram_only", "nvme", "disabled_degraded", "runtime_degraded"]
+KvTierStatus = Literal["RAM", "NVME", "PROMOTING", "MISS"]
 
 _OP_RETRY_BACKOFF_MS: tuple[int, ...] = (5, 10, 20, 50)
 _OP_RETRY_CEILING_MS: int = 5000
+_MAX_KV_BATCH_ITEMS: int = 256
+_DEFAULT_ADMIN_REOPEN_TIMEOUT_MS: int = 30_000
 _U64_MAX: int = (1 << 64) - 1
 
 
@@ -173,6 +177,17 @@ class RecoverResult:
     state: Literal["active", "committed", "in_progress", "handed_off", "expired"]
     active_handles: list[WriteLeaseHandle] | None = None
     manifest_gen: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PrefetchCounts:
+    """5-tuple batch outcome returned by ``KVPREFETCH`` (`C-03`, `C-05`)."""
+
+    queued: int
+    already_ram: int
+    deduped: int
+    missing: int
+    rejected: int
 
 
 class KvControlClient:
@@ -357,6 +372,24 @@ class KvControlClient:
         finally:
             self._end_rpc()
 
+    def _execute_sessionless(
+        self,
+        args: Sequence[str | bytes],
+        *,
+        timeout_ms: int | None = None,
+    ) -> RespValue:
+        self._begin_rpc()
+        try:
+            if isinstance(self._pool, UnixConnectionPool):
+                return self._pool.execute(
+                    args,
+                    prepare=lambda _conn: None,
+                    timeout_ms=timeout_ms,
+                )
+            return self._pool.execute(args)
+        finally:
+            self._end_rpc()
+
     def _request(
         self, args: Sequence[str | bytes], *, required_epoch: int | None = None
     ) -> RespValue:
@@ -386,6 +419,8 @@ class KvControlClient:
                     "KV server epoch changed. "
                     "Call hello() and remap arenas before issuing KV commands."
                 )
+            with self._lock:
+                self._state.negotiated_kv_mode = info.kv_mode
             conn.session_epoch = session_epoch
 
         return self._pool.execute(args, prepare=prepare)
@@ -725,6 +760,72 @@ class KvControlClient:
         self._check_process()
         self._pool.reset_idle()
 
+    def prefetch(
+        self,
+        namespace: str,
+        logical_key_digests: Sequence[bytes],
+    ) -> PrefetchCounts:
+        """Issue fire-and-forget async promotion hint ``KVPREFETCH`` (`C-03`, `C-05`)."""
+        self._check_process()
+        if len(logical_key_digests) > _MAX_KV_BATCH_ITEMS:
+            raise ValueError(f"logical_key_digests exceeds max batch size of {_MAX_KV_BATCH_ITEMS}")
+        if not logical_key_digests:
+            return PrefetchCounts(queued=0, already_ram=0, deduped=0, missing=0, rejected=0)
+        for d in logical_key_digests:
+            if not isinstance(d, bytes) or len(d) != 32:
+                raise ValueError(f"logical_key_digest must be 32-byte bytes, got {d!r}")
+        if isinstance(self._pool, UnixConnectionPool):
+            self._current_epoch()
+        args: list[str | bytes] = [
+            "KVPREFETCH",
+            self.session_id,
+            namespace,
+            *logical_key_digests,
+        ]
+        raw = self._execute(args)
+        return _decode_prefetch_reply(raw)
+
+    def status(
+        self,
+        namespace: str,
+        logical_key_digests: Sequence[bytes],
+    ) -> list[KvTierStatus]:
+        """Query advisory per-block tier residency ``KVSTATUS`` (`C-03`, `C-05`)."""
+        self._check_process()
+        if len(logical_key_digests) > _MAX_KV_BATCH_ITEMS:
+            raise ValueError(f"logical_key_digests exceeds max batch size of {_MAX_KV_BATCH_ITEMS}")
+        if not logical_key_digests:
+            return []
+        for d in logical_key_digests:
+            if not isinstance(d, bytes) or len(d) != 32:
+                raise ValueError(f"logical_key_digest must be 32-byte bytes, got {d!r}")
+        args: list[str | bytes] = [
+            "KVSTATUS",
+            namespace,
+            *logical_key_digests,
+        ]
+        raw = self._execute_sessionless(args)
+        return _decode_status_reply(raw, len(logical_key_digests))
+
+    def stats(self) -> dict[str, str | int | float]:
+        """Fetch and parse ``KVSTATS`` (`# KVCache` section, `C-03`, `C-05`, `C-08`)."""
+        raw = self._execute_sessionless(["KVSTATS"])
+        text = _as_str(raw, "kvstats")
+        return _parse_info_kvcache(text)
+
+    def admin_nvme_reopen(self, *, timeout_ms: int = _DEFAULT_ADMIN_REOPEN_TIMEOUT_MS) -> bool:
+        """Execute serialized ``KVADMIN NVME REOPEN`` (`C-03`, `C-04`, `C-05`)."""
+        if isinstance(timeout_ms, bool) or timeout_ms <= 0:
+            raise ValueError("timeout_ms must be > 0")
+        raw = self._execute_sessionless(["KVADMIN", "NVME", "REOPEN"], timeout_ms=timeout_ms)
+        reply_str = _as_str(raw, "kvadmin_nvme_reopen")
+        if reply_str != "OK":
+            raise ProtocolError(f"Unexpected KVADMIN NVME REOPEN reply: {raw!r}")
+        with self._lock:
+            if self._state.negotiated_boot_epoch_id != 0:
+                self._state.negotiated_kv_mode = "nvme"
+        return True
+
     def close(self) -> None:
         """Retire a quiescent session and close its sockets."""
         self._check_process()
@@ -885,8 +986,8 @@ def _decode_lease_batch(raw: RespValue, boot_epoch_id: int) -> LeaseBatchResult:
         raise ProtocolError(f"Invalid KVLEASE reply: {raw!r}")
     ready = _as_nonneg_int(raw[0], "contiguous_ready_blocks")
     blocks_raw = raw[1]
-    if not isinstance(blocks_raw, list):
-        raise ProtocolError(f"Invalid KVLEASE blocks: {blocks_raw!r}")
+    if not isinstance(blocks_raw, list) or len(blocks_raw) != ready:
+        raise ProtocolError(f"Invalid KVLEASE blocks (expected {ready}): {blocks_raw!r}")
     blocks: list[LeasedBlock] = []
     for blk in blocks_raw:
         if not isinstance(blk, list) or len(blk) != 4:
@@ -965,3 +1066,53 @@ def _decode_recover_reply(raw: RespValue) -> RecoverResult:
     if state == "expired":
         return RecoverResult(state="expired")
     raise ProtocolError(f"Unknown KVRECOVER state: {state!r}")
+
+
+def _decode_prefetch_reply(raw: RespValue) -> PrefetchCounts:
+    if not isinstance(raw, list) or len(raw) != 5:
+        raise ProtocolError(f"Invalid KVPREFETCH reply: {raw!r}")
+    return PrefetchCounts(
+        queued=_as_nonneg_int(raw[0], "queued"),
+        already_ram=_as_nonneg_int(raw[1], "already_ram"),
+        deduped=_as_nonneg_int(raw[2], "deduped"),
+        missing=_as_nonneg_int(raw[3], "missing"),
+        rejected=_as_nonneg_int(raw[4], "rejected"),
+    )
+
+
+_VALID_TIER_STATUSES: frozenset[str] = frozenset({"RAM", "NVME", "PROMOTING", "MISS"})
+
+
+def _decode_status_reply(raw: RespValue, expected_len: int) -> list[KvTierStatus]:
+    if not isinstance(raw, list) or len(raw) != expected_len:
+        raise ProtocolError(f"Invalid KVSTATUS reply (expected {expected_len} items): {raw!r}")
+    out: list[KvTierStatus] = []
+    for idx, item in enumerate(raw):
+        st = _as_str(item, f"status[{idx}]")
+        if st not in _VALID_TIER_STATUSES:
+            raise ProtocolError(f"Unknown KVSTATUS tier state: {st!r}")
+        out.append(cast("KvTierStatus", st))
+    return out
+
+
+def _parse_info_kvcache(text: str) -> dict[str, str | int | float]:
+    out: dict[str, str | int | float] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+        if val.isascii() and (val.isdigit() or (val.startswith("-") and val[1:].isdigit())):
+            out[key] = int(val, 10)
+        else:
+            try:
+                parsed_f = float(val)
+            except ValueError:
+                out[key] = val
+            else:
+                out[key] = parsed_f if math.isfinite(parsed_f) else val
+    return out
