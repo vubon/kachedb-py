@@ -370,9 +370,9 @@ class ArenaRegistry:
 
             # Invoke optional lifecycle hook (`on_post_map`). Failure degrades cleanly to CPU-only!
             if self._hook is not None:
+                new_epoch.cuda_registered = True
                 try:
                     self._hook.on_post_map(new_epoch)
-                    new_epoch.cuda_registered = True
                 except Exception:
                     new_epoch.cuda_registered = False
 

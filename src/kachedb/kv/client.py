@@ -76,6 +76,7 @@ class PendingClientOp:
     cmd_fingerprint: bytes
     op_status: PendingOpStatus = PendingOpStatus.IN_FLIGHT
     retry_count: int = 0
+    boot_epoch_id: int | None = None
 
 
 @dataclass(slots=True)
@@ -242,7 +243,10 @@ class KvControlClient:
 
     @property
     def pending_ops(self) -> dict[int, PendingClientOp]:
-        return self._pending_ops
+        """Return a snapshot of the pending-operation table."""
+        self._check_process()
+        with self._lock:
+            return self._pending_ops.copy()
 
     def _alloc_op_id(self, explicit: int | None) -> int:
         self._check_process()
@@ -271,6 +275,7 @@ class KvControlClient:
         client_op_id: int,
         command_name: str,
         args: Sequence[str | bytes],
+        required_epoch: int | None,
     ) -> tuple[PendingClientOp, bool]:
         h = hashlib.sha256()
         for a in args:
@@ -282,6 +287,7 @@ class KvControlClient:
             command_name=command_name,
             cmd_fingerprint=h.digest(),
             op_status=PendingOpStatus.IN_FLIGHT,
+            boot_epoch_id=required_epoch,
         )
         with self._lock:
             existing = self._pending_ops.get(client_op_id)
@@ -309,7 +315,7 @@ class KvControlClient:
         *,
         required_epoch: int | None = None,
     ) -> RespValue:
-        op, created = self._track_pending(client_op_id, command_name, args)
+        op, created = self._track_pending(client_op_id, command_name, args, required_epoch)
         try:
             reply = self._execute(args, required_epoch=required_epoch)
             self._mark_terminal(client_op_id, expected=op)
@@ -493,6 +499,8 @@ class KvControlClient:
         size_class: int,
         count: int,
         client_op_id: int | None = None,
+        *,
+        boot_epoch_id: int | None = None,
     ) -> list[WriteLeaseHandle]:
         op_id = self._alloc_op_id(client_op_id)
         args: list[str | bytes] = [
@@ -503,7 +511,7 @@ class KvControlClient:
             str(size_class),
             str(count),
         ]
-        raw = self._execute_tracked(op_id, "KVALLOC", args)
+        raw = self._execute_tracked(op_id, "KVALLOC", args, required_epoch=boot_epoch_id)
         return _decode_write_handles(raw)
 
     def commit(
@@ -515,6 +523,8 @@ class KvControlClient:
         manifest_meta_bytes: bytes,
         group_commits: Sequence[CommitGroupInput],
         client_op_id: int | None = None,
+        *,
+        boot_epoch_id: int | None = None,
     ) -> int:
         op_id = self._alloc_op_id(client_op_id)
         args: list[str | bytes] = [
@@ -537,7 +547,7 @@ class KvControlClient:
                     str(gc.crc32),
                 ]
             )
-        raw = self._execute_tracked(op_id, "KVCOMMIT", args)
+        raw = self._execute_tracked(op_id, "KVCOMMIT", args, required_epoch=boot_epoch_id)
         if not isinstance(raw, list) or len(raw) != 1:
             raise ProtocolError(f"Unexpected KVCOMMIT reply: {raw!r}")
         return _as_uint(raw[0], "manifest_gen")
@@ -574,6 +584,8 @@ class KvControlClient:
         expected_start_pos: int,
         logical_key_digests: Sequence[bytes],
         client_op_id: int | None = None,
+        *,
+        boot_epoch_id: int | None = None,
     ) -> LeaseBatchResult:
         if not logical_key_digests:
             raise ValueError("logical_key_digests must be non-empty")
@@ -588,7 +600,7 @@ class KvControlClient:
             str(expected_start_pos),
             *logical_key_digests,
         ]
-        epoch = self._current_epoch()
+        epoch = self._current_epoch() if boot_epoch_id is None else boot_epoch_id
         raw = self._execute_tracked(op_id, "KVLEASE", args, required_epoch=epoch)
         return _decode_lease_batch(raw, epoch)
 
@@ -598,6 +610,8 @@ class KvControlClient:
         from_session_id: str,
         read_lease_ids: Sequence[int],
         client_op_id: int | None = None,
+        *,
+        boot_epoch_id: int | None = None,
     ) -> list[HandoffResult]:
         if not read_lease_ids:
             raise ValueError("read_lease_ids must be non-empty")
@@ -610,7 +624,7 @@ class KvControlClient:
             from_session_id,
             *(str(lid) for lid in read_lease_ids),
         ]
-        epoch = self._current_epoch()
+        epoch = self._current_epoch() if boot_epoch_id is None else boot_epoch_id
         raw = self._execute_tracked(op_id, "KVHANDOFF", args, required_epoch=epoch)
         return _decode_handoff_reply(raw, epoch)
 
@@ -690,12 +704,14 @@ class KvControlClient:
         *,
         quiesced: bool,
         max_wait_ms: int = _OP_RETRY_CEILING_MS,
+        boot_epoch_id: int | None = None,
     ) -> int:
         """Cancel or release all holds for ``client_op_id`` with bounded backoff retry (`BR3.3`).
 
         Retries ``-ERR kv_op_in_progress`` with ``5 ms -> 10 ms -> 20 ms -> 50 ms``
         steps up to ``max_wait_ms`` (default ``5,000 ms``), keeping the ``PendingClientOp``
         registered until a terminal server reply arrives.
+        Pass the issuing epoch to skip cancellation if the server has restarted.
         """
         self._check_process()
         _validate_client_op_id(client_op_id)
@@ -703,6 +719,10 @@ class KvControlClient:
             raise ValueError("max_wait_ms must be >= 0")
 
         with self._lock:
+            if boot_epoch_id is not None and (
+                not boot_epoch_id or boot_epoch_id != self._state.negotiated_boot_epoch_id
+            ):
+                return 0
             existing = self._pending_ops.get(client_op_id)
             if existing is None:
                 created_new = True
@@ -712,6 +732,7 @@ class KvControlClient:
                     command_name="KVRELEASE_OP",
                     cmd_fingerprint=b"",
                     op_status=PendingOpStatus.NEEDS_RELEASE_OP,
+                    boot_epoch_id=boot_epoch_id,
                 )
                 self._pending_ops[client_op_id] = pending
             else:
@@ -730,11 +751,15 @@ class KvControlClient:
                         self.session_id,
                         str(client_op_id),
                         "1" if quiesced else "0",
-                    ]
+                    ],
+                    required_epoch=boot_epoch_id,
                 )
                 count = _as_nonneg_int(raw, "released_count")
-                self._mark_terminal(client_op_id)
+                self._mark_terminal(client_op_id, expected=pending)
                 return count
+            except _EpochChangedError:
+                self._mark_terminal(client_op_id, expected=pending)
+                return 0
             except ResponseError as exc:
                 if "kv_op_in_progress" not in str(exc):
                     with self._lock:

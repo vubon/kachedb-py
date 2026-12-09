@@ -1,0 +1,85 @@
+--- a/vllm/v1/engine/__init__.py
++++ b/vllm/v1/engine/__init__.py
+@@ -187,6 +187,7 @@
+     UTILITY = b"\x03"
+     # Sentinel used within EngineCoreProc.
+     EXECUTOR_FAILED = b"\x04"
++    KACHEDB_SAVE_READY = b"\x7f"
+ 
+ 
+ class ReconfigureDistributedRequest(msgspec.Struct):
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -603,9 +603,44 @@
+ 
+             self._init_data_parallel(vllm_config)
+ 
+-            super().__init__(
+-                vllm_config, executor_class, log_stats, executor_fail_callback
+-            )
++            self._kachedb_wakeup = None
++            transfer = vllm_config.kv_transfer_config
++            scheduler_cls = vllm_config.scheduler_config.scheduler_cls
++            is_kachedb_scheduler = (
++                scheduler_cls == "kachedb.vllm.scheduler.KacheDBScheduler"
++                or (
++                    isinstance(scheduler_cls, type)
++                    and f"{scheduler_cls.__module__}.{scheduler_cls.__qualname__}"
++                    == "kachedb.vllm.scheduler.KacheDBScheduler"
++                )
++            )
++            if (
++                transfer is not None
++                and transfer.kv_connector == "VllmKvConnector"
++                and transfer.kv_connector_module_path == "kachedb.vllm.v1"
++                and is_kachedb_scheduler
++            ):
++                from kachedb.vllm._wakeup import SaveWakeup
++
++                self._kachedb_wakeup = SaveWakeup(
++                    lambda: self.input_queue.put_nowait(
++                        (EngineCoreRequestType.KACHEDB_SAVE_READY, None)
++                    )
++                )
++                transfer.kv_connector_extra_config["_kachedb_wakeup_path"] = (
++                    self._kachedb_wakeup.path
++                )
++
++            try:
++                super().__init__(
++                    vllm_config, executor_class, log_stats, executor_fail_callback
++                )
++            except BaseException:
++                if self._kachedb_wakeup is not None:
++                    self._kachedb_wakeup.close()
++                raise
++            if self._kachedb_wakeup is not None:
++                self._kachedb_wakeup.start()
+ 
+             # Background Threads and Queues for IO. These enable us to
+             # overlap ZMQ socket IO with GPU since they release the GIL,
+@@ -884,6 +919,13 @@
+             req = self.input_queue.get_nowait()
+             self._handle_client_request(*req)
+ 
++    def shutdown(self):
++        try:
++            super().shutdown()
++        finally:
++            if self._kachedb_wakeup is not None:
++                self._kachedb_wakeup.close()
++
+     def _process_engine_step(self) -> bool:
+         """Called only when there are unfinished local requests."""
+ 
+@@ -922,6 +964,10 @@
+             self.output_queue.put_nowait(
+                 (client_idx, EngineCoreOutputs(utility_output=output))
+             )
++        elif request_type == EngineCoreRequestType.KACHEDB_SAVE_READY:
++            if self._kachedb_wakeup is not None:
++                self._kachedb_wakeup.acknowledge()
++                self.scheduler._kachedb_save_wakeup = True
+         elif request_type == EngineCoreRequestType.EXECUTOR_FAILED:
+             raise RuntimeError("Executor failed.")
+         else:

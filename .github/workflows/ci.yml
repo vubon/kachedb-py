@@ -98,9 +98,9 @@ jobs:
         run: cargo build --locked -p kachedb-server
       - name: Install SDK test dependencies
         working-directory: sdk
-        run: pip install -e ".[dev,kv]"
+        run: pip install -e ".[dev,kv,torch]"
       - name: Run live KV tests
         working-directory: sdk
         env:
           KACHEDB_SERVER_BIN: ${{ github.workspace }}/server/target/debug/kachedb-server
-        run: pytest tests/test_kv_skeleton.py -v -x
+        run: pytest tests/test_kv_skeleton.py tests/test_kv_tiered.py tests/test_vllm_v1.py -v -x -rs

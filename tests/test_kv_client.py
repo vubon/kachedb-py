@@ -181,6 +181,20 @@ def test_stale_read_cleanup_is_not_sent_after_epoch_rollover(tmp_path: Path) -> 
     assert pool.execute.call_count == 3
     assert client.release("default", [1], boot_epoch_id=new_epoch) == 1
 
+    # The epoch can change after the connector chooses it but before dispatch.
+    old_epoch = old_group.boot_epoch_id
+    with pytest.raises(KacheConnectionError, match="earlier server epoch"):
+        client.lease("default", 1, bytes(32), 0, [bytes(32)], boot_epoch_id=old_epoch)
+    with pytest.raises(KacheConnectionError, match="earlier server epoch"):
+        client.handoff("default", "scheduler", [1], boot_epoch_id=old_epoch)
+    with pytest.raises(KacheConnectionError, match="earlier server epoch"):
+        client.alloc("default", 0, 1, boot_epoch_id=old_epoch)
+    with pytest.raises(KacheConnectionError, match="earlier server epoch"):
+        client.commit("default", 1, bytes(32), 1, b"", [], boot_epoch_id=old_epoch)
+    assert client.release_op(7, quiesced=True, boot_epoch_id=old_epoch) == 0
+    assert pool.execute.call_count == 4
+    assert client.pending_ops == {}
+
 
 def test_release_op_retains_pending_op_if_retry_ceiling_exceeded(tmp_path: Path) -> None:
     fake_pool = MagicMock()
