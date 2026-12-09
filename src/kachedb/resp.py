@@ -12,13 +12,17 @@ server's ``READ_BUF_SIZE``), not byte-by-byte.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Protocol, Union
 
 from .exceptions import ProtocolError, ResponseError
 
 if TYPE_CHECKING:
     import asyncio
-    import socket
+
+
+class _RecvSocket(Protocol):
+    def recv(self, size: int, /) -> bytes: ...
+
 
 # Type alias for decoded RESP values.
 RespValue = Union[str, bytes, int, list["RespValue"], None]  # noqa: UP007
@@ -67,7 +71,7 @@ class RespReader:
 
     __slots__ = ("_buf", "_chunk_size", "_pos", "_sock")
 
-    def __init__(self, sock: socket.socket, chunk_size: int = _READ_CHUNK_SIZE) -> None:
+    def __init__(self, sock: _RecvSocket, chunk_size: int = _READ_CHUNK_SIZE) -> None:
         self._sock = sock
         self._buf = bytearray()
         self._pos = 0

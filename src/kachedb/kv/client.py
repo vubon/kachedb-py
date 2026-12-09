@@ -13,7 +13,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from kachedb.exceptions import ConnectionError as KacheConnectionError
 from kachedb.exceptions import PoolExhaustedError, ProtocolError, ResponseError
@@ -32,7 +32,7 @@ from kachedb.kv.transport import (
 from kachedb.resp import encode_command
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
     from types import TracebackType
 
@@ -47,6 +47,7 @@ _OP_RETRY_CEILING_MS: int = 5000
 _MAX_KV_BATCH_ITEMS: int = 256
 _DEFAULT_ADMIN_REOPEN_TIMEOUT_MS: int = 30_000
 _U64_MAX: int = (1 << 64) - 1
+_Reply = TypeVar("_Reply")
 
 
 class _EpochChangedError(KacheConnectionError):
@@ -248,6 +249,21 @@ class KvControlClient:
         with self._lock:
             return self._pending_ops.copy()
 
+    def reserve_op_id(self) -> int:
+        """Reserve an operation ID for a caller that owns its recovery."""
+        return self._alloc_op_id(None)
+
+    def op_needs_recovery(self, client_op_id: int, boot_epoch_id: int) -> bool:
+        """Check whether this operation may still own holds in the issuing epoch."""
+        self._check_process()
+        with self._lock:
+            op = self._pending_ops.get(client_op_id)
+            return (
+                op is not None
+                and op.boot_epoch_id == boot_epoch_id
+                and op.op_status is PendingOpStatus.NEEDS_RECOVERY
+            )
+
     def _alloc_op_id(self, explicit: int | None) -> int:
         self._check_process()
         with self._lock:
@@ -312,12 +328,13 @@ class KvControlClient:
         client_op_id: int,
         command_name: str,
         args: Sequence[str | bytes],
+        decode: Callable[[RespValue], _Reply],
         *,
         required_epoch: int | None = None,
-    ) -> RespValue:
+    ) -> _Reply:
         op, created = self._track_pending(client_op_id, command_name, args, required_epoch)
         try:
-            reply = self._execute(args, required_epoch=required_epoch)
+            reply = decode(self._execute(args, required_epoch=required_epoch))
             self._mark_terminal(client_op_id, expected=op)
             return reply
         except ResponseError as exc:
@@ -370,11 +387,15 @@ class KvControlClient:
         return epoch
 
     def _execute(
-        self, args: Sequence[str | bytes], *, required_epoch: int | None = None
+        self,
+        args: Sequence[str | bytes],
+        *,
+        required_epoch: int | None = None,
+        deadline: float | None = None,
     ) -> RespValue:
         self._begin_rpc()
         try:
-            return self._request(args, required_epoch=required_epoch)
+            return self._request(args, required_epoch=required_epoch, deadline=deadline)
         finally:
             self._end_rpc()
 
@@ -383,6 +404,7 @@ class KvControlClient:
         args: Sequence[str | bytes],
         *,
         timeout_ms: int | None = None,
+        deadline: float | None = None,
     ) -> RespValue:
         self._begin_rpc()
         try:
@@ -391,13 +413,18 @@ class KvControlClient:
                     args,
                     prepare=lambda _conn: None,
                     timeout_ms=timeout_ms,
+                    deadline=deadline,
                 )
             return self._pool.execute(args)
         finally:
             self._end_rpc()
 
     def _request(
-        self, args: Sequence[str | bytes], *, required_epoch: int | None = None
+        self,
+        args: Sequence[str | bytes],
+        *,
+        required_epoch: int | None = None,
+        deadline: float | None = None,
     ) -> RespValue:
         with self._lock:
             hello_args = self._hello_args
@@ -406,8 +433,10 @@ class KvControlClient:
                 not required_epoch or required_epoch != expected_epoch
             ):
                 raise _EpochChangedError("KV lease belongs to an earlier server epoch")
-        if not isinstance(self._pool, UnixConnectionPool) or hello_args is None:
+        if not isinstance(self._pool, UnixConnectionPool):
             return self._pool.execute(args)
+        if hello_args is None:
+            return self._pool.execute(args, deadline=deadline)
 
         session_epoch = (self.session_id, expected_epoch)
 
@@ -429,9 +458,11 @@ class KvControlClient:
                 self._state.negotiated_kv_mode = info.kv_mode
             conn.session_epoch = session_epoch
 
-        return self._pool.execute(args, prepare=prepare)
+        return self._pool.execute(args, prepare=prepare, deadline=deadline)
 
-    def hello(self, proto_ver: int = 1, namespace: str | None = None) -> HelloInfo:
+    def hello(
+        self, proto_ver: int = 1, namespace: str | None = None, *, deadline: float | None = None
+    ) -> HelloInfo:
         """Probe server capabilities via ``KVHELLO``.
 
         Silently degrades to ``kv_mode='disabled'`` on genuine connect failure
@@ -441,17 +472,17 @@ class KvControlClient:
         """
         self._begin_rpc()
         try:
-            return self._hello(proto_ver, namespace)
+            return self._hello(proto_ver, namespace, deadline)
         finally:
             self._end_rpc()
 
-    def _hello(self, proto_ver: int, namespace: str | None) -> HelloInfo:
+    def _hello(self, proto_ver: int, namespace: str | None, deadline: float | None) -> HelloInfo:
         ns = namespace or self._namespace
         cmd: list[str | bytes] = ["KVHELLO", str(proto_ver), self.session_id, ns]
         try:
             with macos_worker_registration(self._pool.socket_path, self.session_id) as attempt:
                 if isinstance(self._pool, UnixConnectionPool):
-                    raw = self._pool.execute(cmd, fresh=True)
+                    raw = self._pool.execute(cmd, fresh=True, deadline=deadline)
                 else:
                     raw = self._pool.execute(cmd)
                 info = _decode_hello_reply(raw)
@@ -511,8 +542,13 @@ class KvControlClient:
             str(size_class),
             str(count),
         ]
-        raw = self._execute_tracked(op_id, "KVALLOC", args, required_epoch=boot_epoch_id)
-        return _decode_write_handles(raw)
+        return self._execute_tracked(
+            op_id,
+            "KVALLOC",
+            args,
+            lambda raw: _decode_write_handles(raw, expected_count=count),
+            required_epoch=boot_epoch_id,
+        )
 
     def commit(
         self,
@@ -547,10 +583,9 @@ class KvControlClient:
                     str(gc.crc32),
                 ]
             )
-        raw = self._execute_tracked(op_id, "KVCOMMIT", args, required_epoch=boot_epoch_id)
-        if not isinstance(raw, list) or len(raw) != 1:
-            raise ProtocolError(f"Unexpected KVCOMMIT reply: {raw!r}")
-        return _as_uint(raw[0], "manifest_gen")
+        return self._execute_tracked(
+            op_id, "KVCOMMIT", args, _decode_commit_reply, required_epoch=boot_epoch_id
+        )
 
     def abort(
         self,
@@ -601,8 +636,13 @@ class KvControlClient:
             *logical_key_digests,
         ]
         epoch = self._current_epoch() if boot_epoch_id is None else boot_epoch_id
-        raw = self._execute_tracked(op_id, "KVLEASE", args, required_epoch=epoch)
-        return _decode_lease_batch(raw, epoch)
+        return self._execute_tracked(
+            op_id,
+            "KVLEASE",
+            args,
+            lambda raw: _decode_lease_batch(raw, epoch),
+            required_epoch=epoch,
+        )
 
     def handoff(
         self,
@@ -625,8 +665,13 @@ class KvControlClient:
             *(str(lid) for lid in read_lease_ids),
         ]
         epoch = self._current_epoch() if boot_epoch_id is None else boot_epoch_id
-        raw = self._execute_tracked(op_id, "KVHANDOFF", args, required_epoch=epoch)
-        return _decode_handoff_reply(raw, epoch)
+        return self._execute_tracked(
+            op_id,
+            "KVHANDOFF",
+            args,
+            lambda raw: _decode_handoff_reply(raw, epoch),
+            required_epoch=epoch,
+        )
 
     def release(
         self,
@@ -789,6 +834,8 @@ class KvControlClient:
         self,
         namespace: str,
         logical_key_digests: Sequence[bytes],
+        *,
+        deadline: float | None = None,
     ) -> PrefetchCounts:
         """Issue fire-and-forget async promotion hint ``KVPREFETCH`` (`C-03`, `C-05`)."""
         self._check_process()
@@ -807,13 +854,15 @@ class KvControlClient:
             namespace,
             *logical_key_digests,
         ]
-        raw = self._execute(args)
+        raw = self._execute(args, deadline=deadline)
         return _decode_prefetch_reply(raw)
 
     def status(
         self,
         namespace: str,
         logical_key_digests: Sequence[bytes],
+        *,
+        deadline: float | None = None,
     ) -> list[KvTierStatus]:
         """Query advisory per-block tier residency ``KVSTATUS`` (`C-03`, `C-05`)."""
         self._check_process()
@@ -829,7 +878,7 @@ class KvControlClient:
             namespace,
             *logical_key_digests,
         ]
-        raw = self._execute_sessionless(args)
+        raw = self._execute_sessionless(args, deadline=deadline)
         return _decode_status_reply(raw, len(logical_key_digests))
 
     def stats(self) -> dict[str, str | int | float]:
@@ -986,9 +1035,13 @@ def _decode_hello_reply(raw: RespValue) -> HelloInfo:
     )
 
 
-def _decode_write_handles(raw: RespValue) -> list[WriteLeaseHandle]:
+def _decode_write_handles(
+    raw: RespValue, *, expected_count: int | None = None
+) -> list[WriteLeaseHandle]:
     if not isinstance(raw, list):
         raise ProtocolError(f"Invalid KVALLOC/KVRECOVER handles list: {raw!r}")
+    if expected_count is not None and len(raw) != expected_count:
+        raise ProtocolError(f"KVALLOC returned {len(raw)} handles, expected {expected_count}")
     handles: list[WriteLeaseHandle] = []
     for item in raw:
         if not isinstance(item, list) or len(item) != 6:
@@ -1045,6 +1098,12 @@ def _decode_lease_batch(raw: RespValue, boot_epoch_id: int) -> LeaseBatchResult:
             )
         )
     return LeaseBatchResult(contiguous_ready_blocks=ready, blocks=blocks)
+
+
+def _decode_commit_reply(raw: RespValue) -> int:
+    if not isinstance(raw, list) or len(raw) != 1:
+        raise ProtocolError(f"Unexpected KVCOMMIT reply: {raw!r}")
+    return _as_uint(raw[0], "manifest_gen")
 
 
 def _decode_handoff_reply(raw: RespValue, boot_epoch_id: int) -> list[HandoffResult]:

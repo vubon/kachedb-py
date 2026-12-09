@@ -14,6 +14,7 @@ import socket
 import stat
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -224,17 +225,32 @@ def _is_stale_idle_error(exc: BaseException) -> bool:
     return isinstance(exc, ProtocolError) and "Connection closed while reading RESP" in str(exc)
 
 
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("KV Unix RPC deadline expired")
+    return remaining
+
+
 class _UnixConn:
-    __slots__ = ("reader", "session_epoch", "sock")
+    __slots__ = ("deadline", "reader", "session_epoch", "sock")
 
     def __init__(self, sock: socket.socket) -> None:
         self.sock = sock
-        self.reader = RespReader(sock)
+        self.reader = RespReader(self)
         self.session_epoch: tuple[str, int] | None = None
+        self.deadline: float | None = None
 
     def request(self, payload: bytes) -> RespValue:
+        if self.deadline is not None:
+            self.sock.settimeout(_remaining(self.deadline))
         self.sock.sendall(payload)
         return self.reader.read_response()
+
+    def recv(self, size: int, /) -> bytes:
+        if self.deadline is not None:
+            self.sock.settimeout(_remaining(self.deadline))
+        return self.sock.recv(size)
 
     def close(self) -> None:
         with contextlib.suppress(OSError):
@@ -268,10 +284,13 @@ class UnixConnectionPool:
     def socket_path(self) -> str:
         return self._socket_path
 
-    def _open_conn(self) -> _UnixConn:
+    def _open_conn(self, deadline: float | None = None) -> _UnixConn:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            sock.settimeout(self._connect_timeout_s)
+            timeout = self._connect_timeout_s
+            if deadline is not None:
+                timeout = min(timeout, _remaining(deadline))
+            sock.settimeout(timeout)
             sock.connect(self._socket_path)
             sock.settimeout(self._rpc_timeout_s)
             return _UnixConn(sock)
@@ -286,7 +305,9 @@ class UnixConnectionPool:
                 f"Failed to connect to KV Unix socket {self._socket_path}: {exc}"
             ) from exc
 
-    def _acquire(self, *, fresh: bool = False) -> tuple[_UnixConn, bool]:
+    def _acquire(
+        self, *, fresh: bool = False, deadline: float | None = None
+    ) -> tuple[_UnixConn, bool]:
         self.check_process()
         with self._lock:
             if self._closed:
@@ -304,7 +325,8 @@ class UnixConnectionPool:
             self._in_use += 1
 
         try:
-            return self._open_conn(), False
+            conn = self._open_conn() if deadline is None else self._open_conn(deadline)
+            return conn, False
         except Exception:
             with self._lock:
                 self._in_use = max(0, self._in_use - 1)
@@ -325,6 +347,7 @@ class UnixConnectionPool:
         fresh: bool = False,
         prepare: Callable[[_UnixConn], None] | None = None,
         timeout_ms: int | float | None = None,
+        deadline: float | None = None,
     ) -> RespValue:
         """Send one RESP command over a pooled ``AF_UNIX`` socket and decode the reply.
 
@@ -338,11 +361,13 @@ class UnixConnectionPool:
             self._rpc_timeout_s if timeout_ms is None else max(0.001, float(timeout_ms) / 1000.0)
         )
         while True:
-            conn, from_idle = self._acquire(fresh=use_fresh)
+            conn, from_idle = self._acquire(fresh=use_fresh, deadline=deadline)
             healthy = False
             prepared = prepare is None
             try:
                 conn.sock.settimeout(eff_timeout_s)
+                if deadline is not None:
+                    conn.deadline = min(deadline, time.monotonic() + eff_timeout_s)
                 if prepare is not None:
                     prepare(conn)
                     prepared = True
@@ -374,6 +399,7 @@ class UnixConnectionPool:
                     continue
                 raise KacheConnectionError(f"KV Unix socket I/O error: {exc}") from exc
             finally:
+                conn.deadline = None
                 self._release(conn, healthy=healthy)
 
     def check_process(self) -> None:

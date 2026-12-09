@@ -911,3 +911,43 @@ def test_fresh_checkout_respects_open_socket_limit(
         pool.close()
         for peer in peers:
             peer.close()
+
+
+def test_status_deadline_bounds_partial_resp_replies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = UnixConnectionPool(tmp_path / "unused.sock", rpc_timeout_ms=2000)
+    client_sock, peer = socket.socketpair()
+    conn = _UnixConn(client_sock)
+    allow_finish = threading.Event()
+    connected_until: list[float] = []
+
+    def open_conn(deadline: float) -> _UnixConn:
+        connected_until.append(deadline)
+        return conn
+
+    def reply_prefix() -> None:
+        peer.settimeout(5)
+        assert peer.recv(4096)
+        peer.sendall(b"*1\r\n+RA")
+        assert allow_finish.wait(5)
+
+    monkeypatch.setattr(pool, "_open_conn", open_conn)
+    deadline = time.monotonic() + 0.15
+    try:
+        with (
+            KvControlClient(pool.socket_path, pool=pool) as client,
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            reply = executor.submit(reply_prefix)
+            try:
+                with pytest.raises(KacheTimeoutError):
+                    client.status("default", [bytes(32)], deadline=deadline)
+                assert time.monotonic() < deadline + 0.75
+                assert connected_until == [deadline]
+            finally:
+                allow_finish.set()
+            reply.result(timeout=5)
+    finally:
+        conn.close()
+        peer.close()
