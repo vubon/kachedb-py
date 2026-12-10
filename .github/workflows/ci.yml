@@ -29,13 +29,13 @@ jobs:
         run: pip install -e ".[dev,torch,kv]"
 
       - name: Ruff check
-        run: ruff check src/ tests/
+        run: ruff check src/ tests/ benchmarks/
 
       - name: Ruff format check
-        run: ruff format --check src/ tests/
+        run: ruff format --check src/ tests/ benchmarks/
 
       - name: Mypy type check
-        run: mypy src/kachedb/
+        run: mypy src/kachedb/ benchmarks/
 
   test:
     name: Test (Python ${{ matrix.python-version }})
@@ -103,4 +103,4 @@ jobs:
         working-directory: sdk
         env:
           KACHEDB_SERVER_BIN: ${{ github.workspace }}/server/target/debug/kachedb-server
-        run: pytest tests/test_kv_skeleton.py tests/test_kv_tiered.py tests/test_vllm_v1.py tests/test_sglang_hicache.py -v -x -rs
+        run: pytest tests/test_kv_skeleton.py tests/test_kv_tiered.py tests/test_vllm_v1.py tests/test_sglang_hicache.py tests/test_release_compat_u6.py -v -x -rs
