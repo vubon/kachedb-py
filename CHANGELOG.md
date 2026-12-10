@@ -5,6 +5,26 @@ All notable changes to the `kachedb` Python SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] — Unreleased
+
+### Added
+- **Cross-Process KV-Cache Control Plane & Arena SDK (`kachedb.kv`, `kachedb.descriptor`):**
+  - Added `KvControlClient` over OS-authenticated `AF_UNIX` sockets implementing `KVHELLO` capability negotiation (silent cache-miss degradation against `v0.5.0` or `kv_mode="disabled"`), `KVALLOC`, `KVCOMMIT`, `KVABORT`, `KVLEASE`, `KVHANDOFF`, `KVRELEASE`, `KVRECOVER`, `KVRELEASE_OP`, `KVGOODBYE`, `KVPREFETCH`, `KVSTATUS`, `KVSTATS`, and `KVADMIN NVME REOPEN`.
+  - Added monotonic deadline propagation across connect, send, and partial RESP reads, decode-before-terminal tracked mutation validation, and per-operation `reserve_op_id` / `op_needs_recovery` recovery isolation.
+  - Added `ArenaRegistry` & ref-counted `SlotViewGuard` with `boot_epoch_id` rollover and `ArenaEpochLifecycleHook` (`on_post_map` / `on_pre_unmap`), plus frozen 128-byte `Kvb1Header` + `KvTensorDType` + canonical `LogicalBlockKey` / `SglangOpaqueKey` / `GroupBlockKey` codecs.
+- **Dual-Path CUDA DMA & Pinned `vllm==0.11.1` Connector (`kachedb.kv.dma`, `kachedb.vllm.v1`, `docker/vllm-0.11.1/`):**
+  - Implemented Path A (`cudaHostRegister` direct `/dev/shm`) and Path B (bounded pinned staging capped at `kv_staging_max_mb = 512 MiB`) CUDA DMA with tri-state submission error quiescence.
+  - Implemented `VllmKvConnector` (`KVConnectorBase_V1`) & `KacheDBScheduler` with 100% pure read-only `get_num_new_matched_tokens`, async redundant-hold cleanup, scheduler-to-worker `KVHANDOFF`, multi-rank prefix trimming, failed-load `invalid_block_ids`, stock-safe delayed-save gating, and versioned wake-up patch + isolated `CUDA 12.9.1` Dockerfile.
+- **Zero-Patch Stock `sglang==0.5.3.post1` HiCacheStorage Connector (`kachedb.sglang.hicache`, `docker/sglang-0.5.3.post1/`):**
+  - Implemented dynamic `SglangHiCacheConnector` (`HiCacheStorage` subclass) using stock generic callbacks (`batch_exists`, `batch_get`, `batch_set`, `get`, `set`, `exists`) keyed by `SglangOpaqueKeyV1` (`key_version = 2`), supporting Mode A/B layer groups, all 3 host layouts (`layer_first`, `page_first`, `page_first_direct`), all 6 `KVB1` dtypes (including uint8-backed FP8), PP/LoRA runtime guards, failing clear handler, and isolated `CUDA 12.9.1` Dockerfile.
+- **Milestone 4 Capacity-Aware Benchmark Harness (`benchmarks/kv_offload/`):**
+  - Added reproducible out-of-process `meta-llama/Llama-3.1-8B-Instruct` benchmark runner for Suites A (16K), B (32K–64K), and C (executable 131,072-token 128K), superblock-inclusive budget validator (`32833 MiB` vLLM / `24625 MiB` + `8 GiB` L2 SGLang), pure-Python `HdrHistogram`, and Gate 1 / Gate 2 three-way scorecard verifier.
+- **Isolated Packaging Extras (`pyproject.toml`):**
+  - Kept core `kachedb` strictly `numpy`-only (lazy `blake3`, `torch`, `sglang`) while adding disjoint `[kv]`, `[vllm]` (`vllm==0.11.1`, `torch==2.9.0`), and `[sglang]` (`sglang==0.5.3.post1`, `torch==2.8.0`) extras.
+  - Coordinated release counterpart: `kachedb v0.6.0`.
+
+---
+
 ## [0.4.0] — 2026-11-15
 
 ### Added

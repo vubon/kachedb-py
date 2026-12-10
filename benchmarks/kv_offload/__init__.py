@@ -1,0 +1,102 @@
+"""Milestone 4 reproducible capacity-aware KV-cache offload benchmark harness (`U6`, `C-08`).
+
+All engine execution happens out-of-process inside isolated containers
+(``docker/vllm-0.11.1`` and ``docker/sglang-0.5.3.post1``); this package NEVER
+imports ``vllm`` or ``sglang`` in the harness process.
+"""
+
+from __future__ import annotations
+
+from .config import (
+    DEFAULT_GPU_KV_GIB,
+    DEFAULT_TOTAL_HOST_RAM_GIB,
+    LLAMA_3_1_8B_SPEC,
+    RAM_SLOT_STRIDE_2MB,
+    SUITE_A,
+    SUITE_B,
+    SUITE_C,
+    SUITES,
+    SUPERBLOCK_BYTES,
+    BaselineMode,
+    BenchmarkConfigError,
+    BenchmarkManifest,
+    EngineBudget,
+    EngineKind,
+    ModelSpec,
+    SuiteSpec,
+    compute_class_slots,
+    render_container_launch_cmd,
+    render_kachedb_conf,
+    sglang_budget,
+    validate_benchmark_config,
+    vllm_budget,
+)
+from .gates import (
+    Gate1Result,
+    Gate2BaselineComparison,
+    Gate2Result,
+    OutputEquivalenceReport,
+    check_output_equivalence,
+    evaluate_gate1,
+    evaluate_gate2,
+    format_scorecard_markdown,
+)
+from .metrics import (
+    HdrHistogram,
+    HistogramSummary,
+    KvStatsDelta,
+    KvStatsSnapshot,
+    MeanStd,
+    RunMetrics,
+    SuiteAggregateReport,
+    aggregate_runs,
+    compute_kv_stats_delta,
+    scrape_kv_stats,
+)
+from .workload import TurnCohort, WorkloadTurn, generate_workload_trace
+
+__all__ = [
+    "DEFAULT_GPU_KV_GIB",
+    "DEFAULT_TOTAL_HOST_RAM_GIB",
+    "LLAMA_3_1_8B_SPEC",
+    "RAM_SLOT_STRIDE_2MB",
+    "SUITES",
+    "SUITE_A",
+    "SUITE_B",
+    "SUITE_C",
+    "SUPERBLOCK_BYTES",
+    "BaselineMode",
+    "BenchmarkConfigError",
+    "BenchmarkManifest",
+    "EngineBudget",
+    "EngineKind",
+    "Gate1Result",
+    "Gate2BaselineComparison",
+    "Gate2Result",
+    "HdrHistogram",
+    "HistogramSummary",
+    "KvStatsDelta",
+    "KvStatsSnapshot",
+    "MeanStd",
+    "ModelSpec",
+    "OutputEquivalenceReport",
+    "RunMetrics",
+    "SuiteAggregateReport",
+    "SuiteSpec",
+    "TurnCohort",
+    "WorkloadTurn",
+    "aggregate_runs",
+    "check_output_equivalence",
+    "compute_class_slots",
+    "compute_kv_stats_delta",
+    "evaluate_gate1",
+    "evaluate_gate2",
+    "format_scorecard_markdown",
+    "generate_workload_trace",
+    "render_container_launch_cmd",
+    "render_kachedb_conf",
+    "scrape_kv_stats",
+    "sglang_budget",
+    "validate_benchmark_config",
+    "vllm_budget",
+]
