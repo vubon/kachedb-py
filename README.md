@@ -40,6 +40,31 @@ pip install "kachedb[all]"
 
 ---
 
+## Invalidate a KV-cache namespace
+
+Use the dedicated `KvAdminClient` with the daemon's Unix socket. Connect as the daemon user
+and inspect the boot token and generation before sending an invalidation.
+
+```python
+from kachedb.kv import KvAdminClient
+
+with KvAdminClient("/var/run/kachedb/kachedb-kv.sock") as admin:
+    snapshot = admin.namespace_info("sglang-prod")
+    receipt = admin.invalidate_namespace(
+        "sglang-prod",
+        expected_boot_token=snapshot.boot_token,
+        expected_generation=snapshot.generation,
+        request_id="rotate-sglang-weights",
+    )
+    print(receipt.new_generation)
+```
+
+`UnsupportedByServer` indicates that the daemon lacks this command. A
+`KvNamespaceConflictError` provides the current namespace snapshot in `current` when a
+fresh inspection succeeds. After `KvNamespaceOutcomeUnknownError`, use the same boot token,
+generation, and request ID for any retry. A new pair authorizes a separate invalidation.
+
+
 ## 🚀 Quickstart
 
 ### Synchronous Client

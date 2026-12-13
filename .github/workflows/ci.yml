@@ -93,9 +93,9 @@ jobs:
           python-version: "3.12"
       - name: Verify SDK and server wire fixtures match
         run: cmp sdk/tests/fixtures/kvb1_golden.txt server/crates/kachedb-proto-tensor/tests/fixtures/kvb1_golden.txt
-      - name: Build the server
+      - name: Build the server and CLI
         working-directory: server
-        run: cargo build --locked -p kachedb-server
+        run: cargo build --locked -p kachedb-server -p kachedb-cli
       - name: Install SDK test dependencies
         working-directory: sdk
         run: pip install -e ".[dev,kv,torch]"
@@ -103,4 +103,5 @@ jobs:
         working-directory: sdk
         env:
           KACHEDB_SERVER_BIN: ${{ github.workspace }}/server/target/debug/kachedb-server
-        run: pytest tests/test_kv_skeleton.py tests/test_kv_tiered.py tests/test_vllm_v1.py tests/test_sglang_hicache.py tests/test_release_compat_u6.py -v -x -rs
+          KACHEDB_CLI_BIN: ${{ github.workspace }}/server/target/debug/kachedb-cli
+        run: pytest tests/test_kv_skeleton.py tests/test_kv_tiered.py tests/test_kv_namespace_admin.py tests/test_vllm_v1.py tests/test_sglang_hicache.py tests/test_release_compat_u6.py -v -x -rs

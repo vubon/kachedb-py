@@ -10,7 +10,7 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING, Any
 
 from kachedb.descriptor import Kvb1Header, KvLayout
-from kachedb.exceptions import KacheDBError
+from kachedb.exceptions import KacheDBError, KvNamespaceChangedError
 from kachedb.kv import CommitGroupInput, GroupBlockKey, KvControlClient
 from kachedb.kv.arena import ArenaRegistry
 from kachedb.kv.dma import CudaDma, DmaError
@@ -491,6 +491,9 @@ class WorkerTransfers:
                     producer_event,
                     ready if index == len(blocks) - 1 else None,
                 )
+            except KvNamespaceChangedError:
+                logger.debug("Namespace invalidated during KV save for %s", task.request_id)
+                break
             except DmaError as exc:
                 if not exc.quiesced:
                     raise
