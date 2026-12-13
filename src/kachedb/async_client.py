@@ -112,7 +112,7 @@ class AsyncKacheClient:
 
     async def _execute(self, *args: str | bytes) -> RespValue:
         """Execute a single command and return the response."""
-        if self._writer is None or self._resp_reader is None:
+        if self._writer is None or self._writer.is_closing() or self._resp_reader is None:
             raise ConnectionError("Not connected to KacheDB")
 
         data = encode_command(list(args))
@@ -383,7 +383,7 @@ class AsyncKacheClient:
 
     def pipeline(self) -> AsyncPipeline:
         """Create an async pipeline for batching commands."""
-        if self._writer is None or self._resp_reader is None:
+        if self._writer is None or self._writer.is_closing() or self._resp_reader is None:
             raise ConnectionError("Not connected to KacheDB")
         return AsyncPipeline(self._writer, self._resp_reader)
 

@@ -95,6 +95,7 @@ class Connection:
         if self._sock is not None:
             return
 
+        sock = None
         try:
             sock = socket.create_connection(
                 (self.host, self.port),
@@ -118,12 +119,18 @@ class Connection:
                     sock,
                     server_hostname=self.host if self.ssl_check_hostname else None,
                 )
+            reader = RespReader(sock)
             self._sock = sock
-            self._reader = RespReader(sock)
-        except OSError as exc:
-            raise ConnectionError(
-                f"Failed to connect to KacheDB at {self.host}:{self.port}: {exc}"
-            ) from exc
+            self._reader = reader
+        except BaseException as exc:
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.close()
+            if isinstance(exc, OSError):
+                raise ConnectionError(
+                    f"Failed to connect to KacheDB at {self.host}:{self.port}: {exc}"
+                ) from exc
+            raise
 
     def disconnect(self) -> None:
         """Close the TCP connection."""

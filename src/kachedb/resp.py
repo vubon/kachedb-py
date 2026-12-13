@@ -81,7 +81,10 @@ class RespReader:
 
     def read_response(self) -> RespValue:
         """Read and decode one complete RESP frame from the socket."""
-        return self._parse_frame()
+        try:
+            return self._parse_frame()
+        except (ValueError, RecursionError) as exc:
+            raise ProtocolError("Malformed RESP frame") from exc
 
     # ── Internal Parser ───────────────────────────────────────────────────
 
@@ -146,8 +149,11 @@ class RespReader:
             length = int(self._read_line())
             if length == -1:
                 return None
+            if length < 0:
+                raise ProtocolError("Invalid RESP bulk string length")
             data = self._read_exact(length)
-            self._read_exact(2)  # consume trailing \r\n
+            if self._read_exact(2) != b"\r\n":
+                raise ProtocolError("Missing RESP bulk string terminator")
             return data
 
         if marker == b"*":
@@ -155,7 +161,19 @@ class RespReader:
             count = int(self._read_line())
             if count == -1:
                 return None
-            return [self._parse_frame() for _ in range(count)]
+            if count < 0:
+                raise ProtocolError("Invalid RESP array length")
+            results: list[RespValue] = []
+            first_error = None
+            for _ in range(count):
+                try:
+                    results.append(self._parse_frame())
+                except ResponseError as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
+            return results
 
         if marker == b"_":
             # RESP3 null
@@ -186,7 +204,10 @@ class AsyncRespReader:
 
     async def read_response(self) -> RespValue:
         """Read and decode one complete RESP frame."""
-        return await self._parse_frame()
+        try:
+            return await self._parse_frame()
+        except (ValueError, RecursionError) as exc:
+            raise ProtocolError("Malformed RESP frame") from exc
 
     async def _ensure_data(self, needed: int = 1) -> None:
         while (len(self._buf) - self._pos) < needed:
@@ -239,15 +260,30 @@ class AsyncRespReader:
             length = int(await self._read_line())
             if length == -1:
                 return None
+            if length < 0:
+                raise ProtocolError("Invalid RESP bulk string length")
             data = await self._read_exact(length)
-            await self._read_exact(2)
+            if await self._read_exact(2) != b"\r\n":
+                raise ProtocolError("Missing RESP bulk string terminator")
             return data
 
         if marker == b"*":
             count = int(await self._read_line())
             if count == -1:
                 return None
-            return [await self._parse_frame() for _ in range(count)]
+            if count < 0:
+                raise ProtocolError("Invalid RESP array length")
+            results: list[RespValue] = []
+            first_error = None
+            for _ in range(count):
+                try:
+                    results.append(await self._parse_frame())
+                except ResponseError as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
+            return results
 
         if marker == b"_":
             await self._read_line()
