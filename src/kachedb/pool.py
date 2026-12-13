@@ -103,27 +103,32 @@ class ConnectionPool:
                 )
             self._active_count += 1
 
-        conn = Connection(
-            host=self.host,
-            port=self.port,
-            socket_timeout=self.socket_timeout,
-            decode_responses=self.decode_responses,
-            ssl=self.ssl,
-            ssl_keyfile=self.ssl_keyfile,
-            ssl_certfile=self.ssl_certfile,
-            ssl_ca_certs=self.ssl_ca_certs,
-            ssl_check_hostname=self.ssl_check_hostname,
-        )
-        conn.connect()
-        if self.password is not None:
-            conn.send_command("AUTH", self.password)
-            res = conn.read_response()
-            if res != b"OK" and res != "OK":
-                conn.disconnect()
-                with self._lock:
-                    self._active_count -= 1
-                raise ConnectionError(f"Authentication failed: {res!r}")
-        return conn
+        new_conn: Connection | None = None
+        try:
+            new_conn = Connection(
+                host=self.host,
+                port=self.port,
+                socket_timeout=self.socket_timeout,
+                decode_responses=self.decode_responses,
+                ssl=self.ssl,
+                ssl_keyfile=self.ssl_keyfile,
+                ssl_certfile=self.ssl_certfile,
+                ssl_ca_certs=self.ssl_ca_certs,
+                ssl_check_hostname=self.ssl_check_hostname,
+            )
+            new_conn.connect()
+            if self.password is not None:
+                new_conn.send_command("AUTH", self.password)
+                res = new_conn.read_response()
+                if res != b"OK" and res != "OK":
+                    raise ConnectionError(f"Authentication failed: {res!r}")
+            return new_conn
+        except BaseException:
+            if new_conn is not None:
+                new_conn.disconnect()
+            with self._lock:
+                self._active_count -= 1
+            raise
 
     def release_connection(self, conn: Connection) -> None:
         """Return a connection to the pool for reuse."""
@@ -223,45 +228,46 @@ class AsyncConnectionPool:
                 )
             self._active_count += 1
 
-        ssl_ctx = None
-        if self.ssl:
-            import ssl as _ssl
-
-            ssl_ctx = _ssl.create_default_context(cafile=self.ssl_ca_certs)
-            if not self.ssl_check_hostname:
-                ssl_ctx.check_hostname = False
-                ssl_ctx.verify_mode = _ssl.CERT_NONE
-            if self.ssl_certfile and self.ssl_keyfile:
-                ssl_ctx.load_cert_chain(certfile=self.ssl_certfile, keyfile=self.ssl_keyfile)
-
+        new_writer: asyncio.StreamWriter | None = None
         try:
-            reader, writer = await asyncio.open_connection(
-                self.host,
-                self.port,
-                ssl=ssl_ctx,
-                server_hostname=self.host if (self.ssl and self.ssl_check_hostname) else None,
-            )
-        except OSError as exc:
-            async with self._lock:
-                self._active_count -= 1
-            raise ConnectionError(
-                f"Failed to connect to KacheDB at {self.host}:{self.port}: {exc}"
-            ) from exc
+            ssl_ctx = None
+            if self.ssl:
+                import ssl as _ssl
 
-        resp_reader = _AsyncRespReader(reader)
-        if self.password is not None:
-            from .resp import encode_command
+                ssl_ctx = _ssl.create_default_context(cafile=self.ssl_ca_certs)
+                if not self.ssl_check_hostname:
+                    ssl_ctx.check_hostname = False
+                    ssl_ctx.verify_mode = _ssl.CERT_NONE
+                if self.ssl_certfile and self.ssl_keyfile:
+                    ssl_ctx.load_cert_chain(certfile=self.ssl_certfile, keyfile=self.ssl_keyfile)
 
-            writer.write(encode_command(["AUTH", self.password]))
-            await writer.drain()
-            res = await resp_reader.read_response()
-            if res != b"OK" and res != "OK":
-                writer.close()
-                async with self._lock:
-                    self._active_count -= 1
-                raise ConnectionError(f"Authentication failed: {res!r}")
+            try:
+                reader, new_writer = await asyncio.open_connection(
+                    self.host,
+                    self.port,
+                    ssl=ssl_ctx,
+                    server_hostname=self.host if (self.ssl and self.ssl_check_hostname) else None,
+                )
+            except OSError as exc:
+                raise ConnectionError(
+                    f"Failed to connect to KacheDB at {self.host}:{self.port}: {exc}"
+                ) from exc
+            resp_reader = _AsyncRespReader(reader)
+            if self.password is not None:
+                from .resp import encode_command
 
-        return reader, writer, resp_reader
+                new_writer.write(encode_command(["AUTH", self.password]))
+                await new_writer.drain()
+                res = await resp_reader.read_response()
+                if res != b"OK" and res != "OK":
+                    raise ConnectionError(f"Authentication failed: {res!r}")
+            return reader, new_writer, resp_reader
+        except BaseException:
+            # Setup can be cancelled. Release admission without another await.
+            self._active_count -= 1
+            if new_writer is not None:
+                new_writer.close()
+            raise
 
     async def release_connection(
         self,

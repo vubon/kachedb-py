@@ -492,6 +492,55 @@ def test_lookup_publishes_ready_prefix_before_hinting_nvme_suffix(connector_modu
         connector.shutdown()
 
 
+def test_vllm_stale_save_aborts_and_completes_once(
+    connector_module: Any, short_work_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kachedb.kv import KvAdminClient, KvNamespaceChangedError, UnsupportedByServer
+
+    torch = pytest.importorskip("torch")
+    server = _TieredServer(
+        work_dir=short_work_dir, instance_id="vllm-namespace", nvme_enabled=False
+    )
+    connector = connector_module.VllmKvConnector(_config(str(server.sock_path)), Role.WORKER, None)
+    client = KvControlClient(server.sock_path)
+    connector._backend = MockCuda()
+    connector._worker = WorkerTransfers(client, "default", connector._backend, 64)
+    connector._caches = (torch.zeros((2, 1, 2, 1, 4), dtype=torch.float16),)
+    commit = client.commit
+    calls = []
+    cancel_pending = MagicMock()
+    monkeypatch.setattr(LeaseCleanup, "cancel_pending", cancel_pending)
+    try:
+        with KvAdminClient(server.sock_path) as admin:
+            client.hello()
+            try:
+                before = admin.namespace_info("default")
+            except UnsupportedByServer:
+                pytest.skip("Test requires a server with namespace invalidation")
+
+            def invalidate_before_commit(*args: Any, **kwargs: Any) -> int:
+                calls.append(args[2])
+                admin.invalidate_namespace(
+                    "default", expected_boot_token=before.boot_token, expected_generation=1
+                )
+                with pytest.raises(KvNamespaceChangedError) as failure:
+                    commit(*args, **kwargs)
+                raise failure.value
+
+            monkeypatch.setattr(client, "commit", invalidate_before_commit)
+            save = SaveRequest("stale-save", (0,), connector._identities, (1, 2))
+            connector._save(save, object())
+            assert connector.get_finished(set()) == ({"stale-save"}, None)
+            assert connector.get_finished(set()) == (None, None)
+            assert len(calls) == 1
+            cancel_pending.assert_not_called()
+            assert client.stats()["kv_active_leases"] == 0
+            assert client.status("default", calls) == ["MISS"]
+    finally:
+        connector.shutdown()
+        server.stop()
+
+
 def test_worker_retries_lost_write_abort_on_original_session(
     connector_module: Any, short_work_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

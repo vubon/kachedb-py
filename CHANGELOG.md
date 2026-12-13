@@ -5,6 +5,24 @@ All notable changes to the `kachedb` Python SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] — 2026-12-13
+
+### Added
+- **Dedicated KV-Cache Namespace Admin SDK (`kachedb.kv.admin`):**
+  - Added `KvAdminClient` over an explicit `AF_UNIX` socket path (isolated from worker `KvControlClient`, enforced by source-level connector tests) with `KVSTATS` capability verification (`kv_namespace_invalidation:1` → `UnsupportedByServer`), `namespace_info()`, and conditional `invalidate_namespace()`.
+  - Added typed namespace exceptions: `UnsupportedByServer`, `KvNamespaceConflictError` (attaching fresh `current` info), `KvNamespaceChangedError`, and `KvNamespaceOutcomeUnknownError(request_id)`.
+- **Non-Fatal Stale-Save Handling in Inference Connectors:**
+  - `KvControlClient.commit()` maps `ERR kv_namespace_changed` to `KvNamespaceChangedError`.
+  - `VllmKvConnector` (`WorkerTransfers.save()`) skips stale saves cleanly and completes without crashing or leaking leases.
+  - `SglangHiCacheConnector` returns `False` from `batch_set()` on `KvNamespaceChangedError` and aborts affected write leases.
+
+### Fixed
+- Hardened TCP `Connection.connect()`, `ConnectionPool`, `AsyncConnectionPool`, `Pipeline`, `AsyncPipeline`, and `AsyncKacheClient` against socket/slot leaks and partial pipeline error drains.
+- Normalized malformed RESP framing (`ValueError`/`RecursionError`, negative lengths, missing CRLF) to `ProtocolError` in both `RespReader` and `AsyncRespReader` so post-send invalidation framing errors preserve `request_id` in `KvNamespaceOutcomeUnknownError`.
+- Coordinated release counterpart: `kachedb v0.7.0`.
+
+---
+
 ## [0.5.0] — 2026-12-10
 
 ### Added

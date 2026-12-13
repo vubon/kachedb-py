@@ -16,7 +16,12 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from kachedb.exceptions import ConnectionError as KacheConnectionError
-from kachedb.exceptions import PoolExhaustedError, ProtocolError, ResponseError
+from kachedb.exceptions import (
+    KvNamespaceChangedError,
+    PoolExhaustedError,
+    ProtocolError,
+    ResponseError,
+)
 from kachedb.exceptions import TimeoutError as KacheTimeoutError
 from kachedb.kv.arena import ArenaInfo
 from kachedb.kv.transport import (
@@ -348,6 +353,9 @@ class KvControlClient:
                         op.op_status = PendingOpStatus.NEEDS_RECOVERY
             elif created:
                 self._mark_terminal(client_op_id, expected=op)
+            if command_name == "KVCOMMIT" and str(exc) == "ERR kv_namespace_changed":
+                self._mark_terminal(client_op_id, expected=op)
+                raise KvNamespaceChangedError(str(exc)) from exc
             raise
         except (_EpochChangedError, PoolExhaustedError):
             if created:

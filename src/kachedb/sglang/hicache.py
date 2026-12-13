@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from kachedb.descriptor import Kvb1Header, KvLayout, KvTensorDType
 from kachedb.exceptions import ConnectionError as KacheConnectionError
-from kachedb.exceptions import KacheDBError, ResponseError
+from kachedb.exceptions import KacheDBError, KvNamespaceChangedError, ResponseError
 from kachedb.exceptions import TimeoutError as KacheTimeoutError
 from kachedb.kv.arena import ArenaRegistry
 from kachedb.kv.client import CommitGroupInput, HelloInfo, KvControlClient, LeasedBlock
@@ -1484,6 +1484,9 @@ class SglangHiCacheConnector(_SglangHiCacheStorageBase):  # type: ignore[misc]
             )
             committed = True
             return True, epoch
+        except KvNamespaceChangedError:
+            logger.debug("Namespace invalidated during KV save for page %s", raw_key)
+            return False, epoch
         except Exception as exc:
             logger.debug("SGLang KV write/commit aborted for page %s", raw_key, exc_info=True)
             if commit_op_id is not None:
@@ -1501,7 +1504,7 @@ class SglangHiCacheConnector(_SglangHiCacheStorageBase):  # type: ignore[misc]
     # ─── Observability & Lifecycle ───────────────────────────────────────────
 
     def clear(self) -> None:
-        """Reject storage clear because the KacheDB control plane has no such command."""
+        """Use the daemon's explicit namespace admin command for invalidation."""
         raise NotImplementedError(_CLEAR_UNSUPPORTED)
 
     @staticmethod

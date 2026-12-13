@@ -9,9 +9,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from kachedb.connection import Connection
-from kachedb.exceptions import ConnectionError, PoolExhaustedError
+from kachedb.exceptions import ConnectionError, PoolExhaustedError, ResponseError
 from kachedb.pool import AsyncConnectionPool, ConnectionPool
-from tests.conftest import MockKacheDBServer, resp_simple_string
+from tests.conftest import MockKacheDBServer, resp_error, resp_simple_string
 
 
 class TestConnectionPool:
@@ -229,3 +229,45 @@ class TestAsyncConnectionPool:
         assert mock_ctx.verify_mode == _ssl.CERT_NONE
         mock_ctx.load_cert_chain.assert_called_once_with(certfile="cert.pem", keyfile="key.pem")
         await pool.disconnect_all()
+
+
+def test_sync_connect_failure_restores_capacity(
+    mock_server: MockKacheDBServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = Connection.connect
+    pool = ConnectionPool(port=mock_server.start(), max_connections=1)
+
+    with monkeypatch.context() as fault:
+
+        def refuse(_connection: Connection) -> None:
+            raise ConnectionError("test refusal")
+
+        fault.setattr(Connection, "connect", refuse)
+        with pytest.raises(ConnectionError, match="test refusal"):
+            pool.get_connection()
+
+    assert Connection.connect is original
+    conn = pool.get_connection()
+    pool.release_connection(conn)
+    pool.disconnect_all()
+
+
+def test_sync_auth_error_restores_capacity(mock_server: MockKacheDBServer) -> None:
+    mock_server.program_responses(resp_error("ERR auth rejected"), resp_simple_string("OK"))
+    pool = ConnectionPool(port=mock_server.start(), password="stub", max_connections=1)
+    with pytest.raises(ResponseError, match="auth rejected"):
+        pool.get_connection()
+    conn = pool.get_connection()
+    pool.release_connection(conn)
+    pool.disconnect_all()
+
+
+@pytest.mark.asyncio
+async def test_async_auth_error_restores_capacity(mock_server: MockKacheDBServer) -> None:
+    mock_server.program_responses(resp_error("ERR auth rejected"), resp_simple_string("OK"))
+    pool = AsyncConnectionPool(port=mock_server.start(), password="stub", max_connections=1)
+    with pytest.raises(ResponseError, match="auth rejected"):
+        await pool.get_connection()
+    conn = await pool.get_connection()
+    await pool.release_connection(*conn)
+    await pool.disconnect_all()

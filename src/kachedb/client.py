@@ -479,8 +479,7 @@ class KacheClient:
             pipe.get("a")
             results = pipe.execute()
         """
-        conn = self._get_conn()
-        return Pipeline(conn)
+        return Pipeline(self._conn if self._conn is not None else self._pool)
 
     # ── Vector Search & Semantic Cache Commands ───────────────────────────
 

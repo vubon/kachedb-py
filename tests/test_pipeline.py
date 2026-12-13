@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from kachedb import AsyncKacheClient, KacheClient
+from kachedb import AsyncKacheClient, KacheClient, ResponseError
 from tests.conftest import (
     MockKacheDBServer,
     resp_array,
     resp_bulk_string,
+    resp_error,
     resp_integer,
     resp_simple_string,
 )
@@ -248,3 +249,38 @@ class TestAsyncPipeline:
             assert results[2] == b"1"
             assert results[3] == "OK"
             assert results[4] == [b"1"]
+
+
+def test_pipeline_drains_nested_error_and_later_replies(mock_server: MockKacheDBServer) -> None:
+    mock_server.program_responses(
+        resp_array(resp_error("ERR nested error"), resp_bulk_string(b"array-tail"))
+        + resp_bulk_string(b"pipeline-tail"),
+        resp_bulk_string(b"next-get"),
+    )
+    with KacheClient(port=mock_server.start()) as client:
+        with pytest.raises(ResponseError, match="nested error"):
+            client.pipeline().mget("a", "b").get("a").execute()
+        assert client.get("b") == b"next-get"
+
+
+@pytest.mark.asyncio
+async def test_async_pipeline_drains_after_server_error(mock_server: MockKacheDBServer) -> None:
+    mock_server.program_responses(
+        resp_error("ERR bad integer") + resp_bulk_string(b"pipeline-tail"),
+        resp_bulk_string(b"next-get"),
+    )
+    async with AsyncKacheClient(port=mock_server.start()) as client:
+        with pytest.raises(ResponseError, match="bad integer"):
+            await client.pipeline().incr("a").get("a").execute()
+        assert await client.get("b") == b"next-get"
+
+
+def test_standalone_pipeline_returns_its_pool_slot(mock_server: MockKacheDBServer) -> None:
+    mock_server.program_responses(*(resp_simple_string("PONG") for _ in range(3)))
+    client = KacheClient(port=mock_server.start(), max_connections=1)
+    try:
+        with client.pipeline() as pipe:
+            assert pipe.ping().execute() == ["PONG"]
+        assert client.ping() == "PONG"
+    finally:
+        client.disconnect_all()

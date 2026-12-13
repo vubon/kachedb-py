@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from .exceptions import ResponseError
+from .pool import ConnectionPool
 from .resp import RespValue, encode_commands
 
 if TYPE_CHECKING:
@@ -34,12 +36,12 @@ class Pipeline:
 
     Parameters
     ----------
-    connection : Connection
-        The underlying TCP connection to send commands through.
+    connection : Connection | ConnectionPool
+        A borrowed TCP connection or a pool for per-execution checkout.
     """
 
-    def __init__(self, connection: Connection) -> None:
-        self._conn = connection
+    def __init__(self, connection: Connection | ConnectionPool) -> None:
+        self._connection = connection
         self._commands: list[list[str | bytes]] = []
 
     def _queue(self, *args: str | bytes) -> Pipeline:
@@ -221,13 +223,29 @@ class Pipeline:
 
         packed = encode_commands(self._commands)
         count = len(self._commands)
+        source = self._connection
+        pool = source if isinstance(source, ConnectionPool) else None
+        conn = source.get_connection() if isinstance(source, ConnectionPool) else source
         self._commands.clear()
-
-        self._conn.send_packed(packed)
-
+        first_error = None
         results: list[RespValue] = []
-        for _ in range(count):
-            results.append(self._conn.read_response())
+        complete = False
+        try:
+            conn.send_packed(packed)
+            for _ in range(count):
+                try:
+                    results.append(conn.read_response())
+                except ResponseError as exc:
+                    if first_error is None:
+                        first_error = exc
+            complete = True
+        finally:
+            if not complete:
+                conn.disconnect()
+            if pool is not None:
+                pool.release_connection(conn)
+        if first_error is not None:
+            raise first_error
         return results
 
     def __len__(self) -> int:
@@ -440,12 +458,24 @@ class AsyncPipeline:
         count = len(self._commands)
         self._commands.clear()
 
-        self._writer.write(packed)
-        await self._writer.drain()
-
+        first_error = None
         results: list[RespValue] = []
-        for _ in range(count):
-            results.append(await self._resp_reader.read_response())
+        complete = False
+        try:
+            self._writer.write(packed)
+            await self._writer.drain()
+            for _ in range(count):
+                try:
+                    results.append(await self._resp_reader.read_response())
+                except ResponseError as exc:
+                    if first_error is None:
+                        first_error = exc
+            complete = True
+        finally:
+            if not complete:
+                self._writer.close()
+        if first_error is not None:
+            raise first_error
         return results
 
     def __len__(self) -> int:

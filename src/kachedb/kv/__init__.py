@@ -8,6 +8,13 @@ remains strictly ``numpy``-only (`C-05`, `BR10.1`).
 
 from __future__ import annotations
 
+from kachedb.exceptions import (
+    KvNamespaceChangedError,
+    KvNamespaceConflictError,
+    KvNamespaceOutcomeUnknownError,
+    UnsupportedByServer,
+)
+from kachedb.kv.admin import KvAdminClient, KvNamespaceInfo, KvNamespaceInvalidation
 from kachedb.kv.arena import (
     ArenaEpochLifecycleHook,
     ArenaInfo,
@@ -55,8 +62,14 @@ __all__ = [
     "GroupBlockKey",
     "HandoffResult",
     "HelloInfo",
+    "KvAdminClient",
     "KvControlClient",
     "KvMode",
+    "KvNamespaceChangedError",
+    "KvNamespaceConflictError",
+    "KvNamespaceInfo",
+    "KvNamespaceInvalidation",
+    "KvNamespaceOutcomeUnknownError",
     "KvTierStatus",
     "LeaseBatchResult",
     "LeasedBlock",
@@ -72,6 +85,7 @@ __all__ = [
     "SglangOpaqueKey",
     "SlotViewGuard",
     "UnixConnectionPool",
+    "UnsupportedByServer",
     "WriteLeaseHandle",
     "compute_layer_group_range",
 ]

@@ -1361,6 +1361,47 @@ def _live_fault_config(server: _LiveKvServer) -> _FakeHiCacheStorageConfig:
     )
 
 
+def test_sglang_stale_save_returns_false_and_aborts(
+    short_work_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kachedb.kv import KvAdminClient, KvNamespaceChangedError, UnsupportedByServer
+
+    server = _LiveKvServer(
+        work_dir=short_work_dir, instance_id="sglang-namespace", nvme_enabled=False
+    )
+    try:
+        with (
+            SglangHiCacheConnector(_live_fault_config(server)) as conn,
+            KvAdminClient(server.sock_path) as admin,
+        ):
+            client = conn._client
+            client.hello(namespace="sglang_faults")
+            try:
+                before = admin.namespace_info("sglang_faults")
+            except UnsupportedByServer:
+                pytest.skip("Test requires a server with namespace invalidation")
+            commit = client.commit
+            calls = []
+
+            def invalidate_before_commit(*args: Any, **kwargs: Any) -> int:
+                calls.append(args[2])
+                admin.invalidate_namespace(
+                    "sglang_faults", expected_boot_token=before.boot_token, expected_generation=1
+                )
+                with pytest.raises(KvNamespaceChangedError) as failure:
+                    commit(*args, **kwargs)
+                raise failure.value
+
+            monkeypatch.setattr(client, "commit", invalidate_before_commit)
+            value = torch.ones(32, dtype=torch.float16)
+            assert conn.batch_set(["stale-page"], [value]) is False
+            assert len(calls) == 1
+            assert client.stats()["kv_active_leases"] == 0
+            assert client.status("sglang_faults", calls) == ["MISS"]
+    finally:
+        server.stop()
+
+
 def test_live_failed_read_only_cancels_its_own_lease_and_close_drains_writer(
     short_work_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
