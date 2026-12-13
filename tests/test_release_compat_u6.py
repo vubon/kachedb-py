@@ -562,15 +562,17 @@ def _load_pyproject(path: Path) -> dict[str, Any]:
 
 
 def test_c08_packaging_isolation_and_version_parity() -> None:
-    """Verify isolated `[vllm]` / `[sglang]` extras, numpy-only core, and v0.5.0 target."""
+    """Verify decoupled `[vllm]` / `[sglang]` extras, numpy-only core, and version parity."""
     pyproject = _load_pyproject(SDK_ROOT / "pyproject.toml")
     assert pyproject["project"]["dependencies"] == ["numpy>=1.24"]
     extras = pyproject["project"]["optional-dependencies"]
     assert extras["kv"] == ["blake3>=1.0.0"]
-    assert set(extras["vllm"]) == {"blake3>=1.0.0", "vllm==0.11.1", "torch==2.9.0"}
-    assert set(extras["sglang"]) == {"blake3>=1.0.0", "sglang==0.5.3.post1", "torch==2.8.0"}
-    assert "sglang" not in " ".join(extras["vllm"])
-    assert "vllm" not in " ".join(extras["sglang"])
+    assert extras["vllm"] == ["blake3>=1.0.0"]
+    assert extras["sglang"] == ["blake3>=1.0.0"]
+    all_extra_specs = [spec for specs in extras.values() for spec in specs]
+    assert not any(
+        spec.startswith(("vllm==", "sglang==", "torch==")) for spec in all_extra_specs
+    ), f"Host runtimes must not be hard-pinned in pyproject.toml: {all_extra_specs}"
     assert __version__ == "0.6.0"
 
     # Core `kachedb` must import cleanly with torch/vllm/sglang/blake3 blocked.

@@ -28,10 +28,10 @@ pip install "kachedb[gemma]"
 # PyTorch tensor zero-copy support (FP16, BF16, FP32, INT8)
 pip install "kachedb[torch]"
 
-# vLLM PagedAttention KV-transfer plugin
+# vLLM PagedAttention KV-transfer plugin (install into your existing vLLM + PyTorch environment)
 pip install "kachedb[vllm]"
 
-# SGLang RadixAttention KV-cache plugin
+# SGLang RadixAttention KV-cache plugin (install into your existing SGLang + PyTorch environment)
 pip install "kachedb[sglang]"
 
 # Install all plugins & dependencies
