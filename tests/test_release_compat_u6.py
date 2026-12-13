@@ -571,7 +571,7 @@ def test_c08_packaging_isolation_and_version_parity() -> None:
     assert set(extras["sglang"]) == {"blake3>=1.0.0", "sglang==0.5.3.post1", "torch==2.8.0"}
     assert "sglang" not in " ".join(extras["vllm"])
     assert "vllm" not in " ".join(extras["sglang"])
-    assert __version__ == "0.5.0"
+    assert __version__ == "0.6.0"
 
     # Core `kachedb` must import cleanly with torch/vllm/sglang/blake3 blocked.
     subprocess.run(
@@ -677,7 +677,7 @@ def test_live_c08_kachedb_mcp_and_proxy_compat_with_default_kv_disabled(
             assert client.ping() in ("PONG", b"PONG")
             info_srv = client._execute("INFO", "server")
             assert isinstance(info_srv, bytes)
-            assert b"kachedb_version:0.6.0" in info_srv
+            assert b"kachedb_version:0.7.0" in info_srv
             assert b"# KVCache" not in info_srv
 
             info_kv = client._execute("INFO", "kvcache")
