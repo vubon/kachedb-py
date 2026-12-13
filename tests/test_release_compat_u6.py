@@ -574,7 +574,7 @@ def test_c08_packaging_isolation_and_version_parity() -> None:
     assert not any(
         spec.startswith(("vllm==", "sglang==", "torch==")) for spec in all_extra_specs
     ), f"Host runtimes must not be hard-pinned in pyproject.toml: {all_extra_specs}"
-    assert __version__ == "0.6.0"
+    assert __version__ == "0.6.1"
 
     # Core `kachedb` must import cleanly with torch/vllm/sglang/blake3 blocked.
     subprocess.run(

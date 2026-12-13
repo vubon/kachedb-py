@@ -5,6 +5,14 @@ All notable changes to the `kachedb` Python SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] — 2026-12-14
+
+### Security & Packaging
+- Decoupled `[vllm]` and `[sglang]` optional extras in `pyproject.toml` to `["blake3>=1.0.0"]` instead of hard-pinning host inference runtimes (`vllm==0.11.1`, `sglang==0.5.3.post1`, `torch==2.8.0`/`2.9.0`), resolving all 57 Dependabot security alerts and preventing `pip install "kachedb[vllm]"` / `"kachedb[sglang]"` from overwriting user-managed CUDA/PyTorch/engine environments.
+- Updated `INFO server` compatibility tests to accept any `0.7.x` `kachedb-server` patch release (`kachedb v0.7.1`).
+
+---
+
 ## [0.6.0] — 2026-12-13
 
 ### Added
