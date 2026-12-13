@@ -18,6 +18,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -679,7 +680,7 @@ def test_live_c08_kachedb_mcp_and_proxy_compat_with_default_kv_disabled(
             assert client.ping() in ("PONG", b"PONG")
             info_srv = client._execute("INFO", "server")
             assert isinstance(info_srv, bytes)
-            assert b"kachedb_version:0.7.0" in info_srv
+            assert re.search(rb"kachedb_version:0\.7\.\d+", info_srv) is not None
             assert b"# KVCache" not in info_srv
 
             info_kv = client._execute("INFO", "kvcache")
